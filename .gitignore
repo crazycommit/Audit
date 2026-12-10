@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+
+# SQLite runtime database
+*.db
+*.db-wal
+*.db-shm
+
+# Large raw / generated datasets (>50 MB)
+*.xes
+backend/data/bpi_clean.csv
+backend/data/_bpi_raw_tmp.csv
+
+# Frontend dependencies & build artifacts
+frontend/node_modules/
+frontend/dist/
+frontend/tsconfig.tsbuildinfo
+
+# Environment & logs
+.env
+.env.*
+*.log
+.DS_Store
+Thumbs.db

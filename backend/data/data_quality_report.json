@@ -1,0 +1,21 @@
+{
+  "source_xes": "C:\\Users\\Click\\Downloads\\detection\\BPI_Challenge_2019.xes",
+  "traces_seen": 251734,
+  "events_seen": 1595923,
+  "rows_kept_raw": 643239,
+  "rows_after_operation_filter": 643239,
+  "dropped_invalid_core": 0,
+  "dropped_non_positive_amount": 270,
+  "dropped_corrupted_pre_2017": 77,
+  "corrupted_pre_2017_years": {
+    "1948": 5,
+    "1993": 9,
+    "2001": 9,
+    "2008": 45,
+    "2015": 3,
+    "2016": 6
+  },
+  "clean_rows_retained": 642892,
+  "clean_date_min": "2017-01-05T22:59:00Z",
+  "clean_date_max": "2020-04-09T21:59:00Z"
+}

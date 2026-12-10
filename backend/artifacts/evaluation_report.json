@@ -1,0 +1,512 @@
+{
+  "data_quality_report": {
+    "source_xes": "C:\\Users\\Click\\Downloads\\detection\\BPI_Challenge_2019.xes",
+    "traces_seen": 251734,
+    "events_seen": 1595923,
+    "rows_kept_raw": 643239,
+    "rows_after_operation_filter": 643239,
+    "dropped_invalid_core": 0,
+    "dropped_non_positive_amount": 270,
+    "dropped_corrupted_pre_2017": 77,
+    "corrupted_pre_2017_years": {
+      "1948": 5,
+      "1993": 9,
+      "2001": 9,
+      "2008": 45,
+      "2015": 3,
+      "2016": 6
+    },
+    "clean_rows_retained": 642892,
+    "clean_date_min": "2017-01-05T22:59:00Z",
+    "clean_date_max": "2020-04-09T21:59:00Z"
+  },
+  "model_metadata": {
+    "algorithm": "IsolationForest + Règles Métier Comptables",
+    "hyperparameters": {
+      "model_type": "IsolationForest",
+      "n_estimators": 200,
+      "max_samples": 1024,
+      "contamination": 0.05
+    },
+    "fusion_weights": {
+      "ml_weight": 0.55,
+      "rule_weight": 0.45,
+      "synergy_coef": 25.0
+    },
+    "criticality_thresholds": {
+      "Critique": 75.0,
+      "Élevé": 50.0,
+      "Modéré": 30.0,
+      "Normal": 0.0
+    },
+    "train_reference_stats": {
+      "n_train": 450024,
+      "known_vendors_count": 1700,
+      "known_users_count": 38,
+      "user_tz_profiles_count": 31,
+      "global_amount_median_eur": 617.0,
+      "global_amount_p95_eur": 25708.7,
+      "global_amount_p99_eur": 218986.0
+    },
+    "active_rules": [
+      {
+        "rule_id": "DOUBLON_48H",
+        "short_name": "Doublon potentiel (48h)",
+        "weight": 50.0,
+        "description": "Même fournisseur, même opération et même montant dans une fenêtre de 48h (hors multi-lignes d'un même bon de commande et lots batch ; poids modulé selon matérialité : 50 pts ≥ 2 000 €, 25 pts entre 500–1 999 €, 15 pts < 500 €)."
+      },
+      {
+        "rule_id": "HORS_HORAIRES_HUMAIN",
+        "short_name": "Saisie hors habitudes / horaires",
+        "weight": 45.0,
+        "description": "Saisie humaine hors plage horaire habituelle [P05, P95] de l'utilisateur apprise sur le Train (si ≥ 20 écritures) ou hors 07h–20h UTC + week-end en fallback (comptes batch_ et NONE exclus)."
+      },
+      {
+        "rule_id": "FRACTIONNEMENT_SEUIL",
+        "short_name": "Fractionnement sous seuil",
+        "weight": 48.0,
+        "description": "Montant positionné juste sous un seuil d'approbation critique (4 750–4 999 €, 9 500–9 999 € ou 47 500–49 999 €)."
+      },
+      {
+        "rule_id": "NOUVEAU_FOURNISSEUR_ELEVE",
+        "short_name": "Nouveau fournisseur & montant élevé",
+        "weight": 58.0,
+        "description": "Fournisseur inconnu de l'historique d'entraînement avec un montant supérieur au 95e percentile du Train."
+      }
+    ],
+    "features_count": 20,
+    "features": [
+      "log_montant",
+      "hour",
+      "day_of_week",
+      "is_weekend",
+      "is_off_hours",
+      "is_batch_user",
+      "is_system_none",
+      "vendor_rel_diff",
+      "vendor_amount_zscore",
+      "vendor_log_zscore",
+      "vendor_freq",
+      "is_new_vendor",
+      "user_freq",
+      "is_new_user",
+      "categorie_freq",
+      "type_doc_freq",
+      "op_record_invoice",
+      "op_clear_invoice",
+      "op_vendor_creates",
+      "op_subsequent_invoice"
+    ],
+    "zero_leakage_guarantees": [
+      "Split chronologique strict 70% Train / 15% Validation / 15% Test sur date_saisie (timestamps SAP corrompus < 2017 filtrés)",
+      "RobustScaler, moyennes/écarts-types fournisseurs, plages horaires [P05, P95] par utilisateur et quantiles fittés UNIQUEMENT sur X_train",
+      "Cold-start fournisseurs/utilisateurs géré via médiane globale du Train + indicateur is_new_vendor et fallback 07h–20h",
+      "Sélection d'hyperparamètres et comparaison LOF exécutées exclusivement sur Validation",
+      "Benchmark Precision/Recall/PR-AUC mesuré sur une copie isolée du Test avec anomalies injectées"
+    ]
+  },
+  "validation_model_selection": [
+    {
+      "model_type": "IsolationForest",
+      "n_estimators": 100,
+      "max_samples": 256,
+      "contamination": 0.03,
+      "val_ks_vs_train": 0.1301,
+      "val_psi_vs_train": 0.0895,
+      "val_ml_tail_pct": 5.12,
+      "val_probe_pr_auc": 0.2659,
+      "fit_eval_sec": 3.76
+    },
+    {
+      "model_type": "IsolationForest",
+      "n_estimators": 150,
+      "max_samples": 512,
+      "contamination": 0.05,
+      "val_ks_vs_train": 0.1371,
+      "val_psi_vs_train": 0.1155,
+      "val_ml_tail_pct": 5.21,
+      "val_probe_pr_auc": 0.3355,
+      "fit_eval_sec": 6.21
+    },
+    {
+      "model_type": "IsolationForest",
+      "n_estimators": 200,
+      "max_samples": 1024,
+      "contamination": 0.05,
+      "val_ks_vs_train": 0.1421,
+      "val_psi_vs_train": 0.1165,
+      "val_ml_tail_pct": 5.84,
+      "val_probe_pr_auc": 0.4516,
+      "fit_eval_sec": 9.37
+    },
+    {
+      "model_type": "IsolationForest",
+      "n_estimators": 200,
+      "max_samples": 512,
+      "contamination": 0.03,
+      "val_ks_vs_train": 0.1399,
+      "val_psi_vs_train": 0.1141,
+      "val_ml_tail_pct": 5.23,
+      "val_probe_pr_auc": 0.3404,
+      "fit_eval_sec": 8.17
+    },
+    {
+      "model_type": "LocalOutlierFactor(novelty=True, 40k fit)",
+      "n_estimators": null,
+      "max_samples": 40000,
+      "contamination": 0.05,
+      "val_ks_vs_train": 0.203,
+      "val_psi_vs_train": 0.2907,
+      "val_ml_tail_pct": 21.34,
+      "val_probe_pr_auc": 0.239,
+      "fit_eval_sec": 10.18
+    }
+  ],
+  "stability_train_val_test": {
+    "train": {
+      "rows": 450024,
+      "ml_mean": 16.0,
+      "ml_std": 14.85,
+      "ml_quantiles": {
+        "p50": 12.0,
+        "p75": 18.91,
+        "p90": 35.68,
+        "p95": 48.0,
+        "p99": 78.0
+      },
+      "final_mean": 10.42,
+      "final_std": 10.52,
+      "final_quantiles": {
+        "p50": 7.16,
+        "p75": 12.23,
+        "p90": 24.76,
+        "p95": 32.28,
+        "p99": 49.9
+      },
+      "alert_rate_ge_30_pct": 6.206,
+      "alert_rate_ge_50_pct": 0.825,
+      "alert_rate_ge_75_pct": 0.138,
+      "tier_counts": {
+        "Normal": 422112,
+        "Modéré": 24200,
+        "Élevé": 3093,
+        "Critique": 619
+      },
+      "date_min": "2017-01-05T22:59:00Z",
+      "date_max": "2018-09-28T08:26:00Z"
+    },
+    "validation": {
+      "rows": 96434,
+      "ml_mean": 19.67,
+      "ml_std": 15.71,
+      "ml_quantiles": {
+        "p50": 15.07,
+        "p75": 25.32,
+        "p90": 40.38,
+        "p95": 51.13,
+        "p99": 78.05
+      },
+      "final_mean": 12.28,
+      "final_std": 10.43,
+      "final_quantiles": {
+        "p50": 9.19,
+        "p75": 16.55,
+        "p90": 25.72,
+        "p95": 33.26,
+        "p99": 48.66
+      },
+      "alert_rate_ge_30_pct": 6.738,
+      "alert_rate_ge_50_pct": 0.763,
+      "alert_rate_ge_75_pct": 0.15,
+      "tier_counts": {
+        "Normal": 89937,
+        "Modéré": 5761,
+        "Élevé": 591,
+        "Critique": 145
+      },
+      "date_min": "2018-09-28T08:26:00Z",
+      "date_max": "2018-11-16T22:59:00Z",
+      "ks_ml_vs_train": 0.142,
+      "ks_final_vs_train": 0.1316,
+      "psi_ml_vs_train": 0.1165,
+      "psi_final_vs_train": 0.104
+    },
+    "test": {
+      "rows": 96434,
+      "ml_mean": 20.32,
+      "ml_std": 15.8,
+      "ml_quantiles": {
+        "p50": 16.74,
+        "p75": 24.74,
+        "p90": 39.9,
+        "p95": 52.88,
+        "p99": 82.17
+      },
+      "final_mean": 12.98,
+      "final_std": 11.11,
+      "final_quantiles": {
+        "p50": 10.15,
+        "p75": 15.91,
+        "p90": 27.52,
+        "p95": 35.83,
+        "p99": 51.2
+      },
+      "alert_rate_ge_30_pct": 8.083,
+      "alert_rate_ge_50_pct": 1.171,
+      "alert_rate_ge_75_pct": 0.263,
+      "tier_counts": {
+        "Normal": 88641,
+        "Modéré": 6664,
+        "Élevé": 875,
+        "Critique": 254
+      },
+      "date_min": "2018-11-16T22:59:00Z",
+      "date_max": "2020-04-09T21:59:00Z",
+      "ks_ml_vs_train": 0.1909,
+      "ks_final_vs_train": 0.1808,
+      "psi_ml_vs_train": 0.1999,
+      "psi_final_vs_train": 0.1614
+    }
+  },
+  "test_benchmark": {
+    "benchmark_total_rows": 97934,
+    "injected_anomalies_count": 1500,
+    "injected_prevalence_pct": 1.532,
+    "metrics_hybrid": {
+      "pr_auc": 0.6527,
+      "roc_auc": 0.9856,
+      "precision_at_k": {
+        "P@100": 0.92,
+        "P@500": 0.758,
+        "P@1000": 0.771,
+        "P@1500": 0.658,
+        "P@2000": 0.622
+      },
+      "thresholds": {
+        "Modere_ge_30": {
+          "threshold": 30.0,
+          "precision": 0.1552,
+          "recall": 0.9547,
+          "f1": 0.267,
+          "fpr_conservative": 0.0808,
+          "predicted_positives": 9227
+        },
+        "Eleve_ge_50": {
+          "threshold": 50.0,
+          "precision": 0.5266,
+          "recall": 0.838,
+          "f1": 0.6468,
+          "fpr_conservative": 0.0117,
+          "predicted_positives": 2387
+        },
+        "Critique_ge_75": {
+          "threshold": 75.0,
+          "precision": 0.7648,
+          "recall": 0.5507,
+          "f1": 0.6403,
+          "fpr_conservative": 0.0026,
+          "predicted_positives": 1080
+        }
+      }
+    },
+    "metrics_ml_only": {
+      "pr_auc": 0.5108,
+      "roc_auc": 0.9428
+    },
+    "scenario_recall": {
+      "duplicate_48h": {
+        "count": 300,
+        "mean_hybrid_score": 59.36,
+        "mean_ml_score": 50.81,
+        "recall_ge_30": 0.8033,
+        "recall_ge_50": 0.55,
+        "recall_ge_75": 0.3467
+      },
+      "new_vendor_high": {
+        "count": 300,
+        "mean_hybrid_score": 78.95,
+        "mean_ml_score": 73.65,
+        "recall_ge_30": 1.0,
+        "recall_ge_50": 1.0,
+        "recall_ge_75": 0.7733
+      },
+      "off_hours_human": {
+        "count": 300,
+        "mean_hybrid_score": 82.93,
+        "mean_ml_score": 93.62,
+        "recall_ge_30": 1.0,
+        "recall_ge_50": 1.0,
+        "recall_ge_75": 0.8967
+      },
+      "split_threshold": {
+        "count": 300,
+        "mean_hybrid_score": 65.21,
+        "mean_ml_score": 66.52,
+        "recall_ge_30": 0.97,
+        "recall_ge_50": 0.64,
+        "recall_ge_75": 0.51
+      },
+      "vendor_amount_spike_ml_only": {
+        "count": 300,
+        "mean_hybrid_score": 61.8,
+        "mean_ml_score": 97.39,
+        "recall_ge_30": 1.0,
+        "recall_ge_50": 1.0,
+        "recall_ge_75": 0.2267
+      }
+    },
+    "raw_test_false_positive_analysis": {
+      "raw_test_rows": 96434,
+      "raw_test_alerts_ge_30": 7795,
+      "raw_test_alert_rate_pct": 8.08,
+      "fp_patterns": [
+        {
+          "categorie_fp": "Décalage horaire hors profil utilisateur (02h–06h UTC résiduel)",
+          "count": 233,
+          "pct_of_alerts": 2.99,
+          "explication": "Saisies matinales (02h–06h UTC) hors plage [P05, P95] apprise sur le Train ou pour des utilisateurs avec < 20 écritures d'historique."
+        },
+        {
+          "categorie_fp": "Commandes catalogue récurrentes (< 2 000 € à 48h, ML atypique)",
+          "count": 334,
+          "pct_of_alerts": 4.28,
+          "explication": "Commandes récurrentes < 2 000 € conservées uniquement lorsque le profil ML présente une déviation significative (poids règle atténué + plafond Modéré < 500 €)."
+        },
+        {
+          "categorie_fp": "Période de clôture comptable (20–31 déc., badge informatif)",
+          "count": 622,
+          "pct_of_alerts": 7.98,
+          "explication": "Alertes survenues durant la clôture annuelle (signalées par badge informatif sans mise en liste blanche afin de préserver les cas critiques réels)."
+        },
+        {
+          "categorie_fp": "Montants ronds contractuels sous seuil (ex. 9 500 € / 9 800 €)",
+          "count": 2,
+          "pct_of_alerts": 0.03,
+          "explication": "Prestations forfaitaires à montant rond tombant naturellement dans la bande 9 500–9 999 €."
+        },
+        {
+          "categorie_fp": "Nouveaux fournisseurs CAPEX / Production légitimes",
+          "count": 9,
+          "pct_of_alerts": 0.12,
+          "explication": "Fournisseurs récemment référencés après le split Train sur des projets industriels élevés."
+        }
+      ],
+      "top_raw_alerts": [
+        {
+          "id_ecriture": "4507076150_00250",
+          "fournisseur": "vendorID_1860",
+          "operation": "Record Invoice Receipt",
+          "date_saisie": "2018-12-17T04:52:00Z",
+          "utilisateur": "user_359",
+          "montant": 4927.0,
+          "score_risque": 100.0,
+          "criticite": "Critique",
+          "regles": [
+            "Saisie hors habitudes / horaires",
+            "Fractionnement sous seuil"
+          ]
+        },
+        {
+          "id_ecriture": "4508076276_00010",
+          "fournisseur": "vendorID_1928",
+          "operation": "Record Invoice Receipt",
+          "date_saisie": "2018-12-17T04:56:00Z",
+          "utilisateur": "user_359",
+          "montant": 9547.0,
+          "score_risque": 100.0,
+          "criticite": "Critique",
+          "regles": [
+            "Saisie hors habitudes / horaires",
+            "Fractionnement sous seuil"
+          ]
+        },
+        {
+          "id_ecriture": "4508047391_00010",
+          "fournisseur": "vendorID_0183",
+          "operation": "Clear Invoice",
+          "date_saisie": "2018-11-27T04:58:00Z",
+          "utilisateur": "user_020",
+          "montant": 49079.0,
+          "score_risque": 100.0,
+          "criticite": "Critique",
+          "regles": [
+            "Saisie hors habitudes / horaires",
+            "Fractionnement sous seuil"
+          ]
+        },
+        {
+          "id_ecriture": "2000052973_00001",
+          "fournisseur": "vendorID_1611",
+          "operation": "Record Invoice Receipt",
+          "date_saisie": "2018-12-24T07:27:00Z",
+          "utilisateur": "user_020",
+          "montant": 173205.0,
+          "score_risque": 100.0,
+          "criticite": "Critique",
+          "regles": [
+            "Doublon potentiel (48h)",
+            "Nouveau fournisseur & montant élevé"
+          ]
+        },
+        {
+          "id_ecriture": "4508070215_00010",
+          "fournisseur": "vendorID_0106",
+          "operation": "Record Invoice Receipt",
+          "date_saisie": "2019-01-09T05:18:00Z",
+          "utilisateur": "user_019",
+          "montant": 13652.0,
+          "score_risque": 100.0,
+          "criticite": "Critique",
+          "regles": [
+            "Doublon potentiel (48h)",
+            "Saisie hors habitudes / horaires"
+          ]
+        },
+        {
+          "id_ecriture": "4508042471_00010",
+          "fournisseur": "vendorID_0262",
+          "operation": "Clear Invoice",
+          "date_saisie": "2018-11-27T04:51:00Z",
+          "utilisateur": "user_020",
+          "montant": 70494.0,
+          "score_risque": 100.0,
+          "criticite": "Critique",
+          "regles": [
+            "Doublon potentiel (48h)",
+            "Saisie hors habitudes / horaires"
+          ]
+        },
+        {
+          "id_ecriture": "2000052973_00001",
+          "fournisseur": "vendorID_1611",
+          "operation": "Record Invoice Receipt",
+          "date_saisie": "2018-12-24T08:27:00Z",
+          "utilisateur": "user_013",
+          "montant": 173205.0,
+          "score_risque": 100.0,
+          "criticite": "Critique",
+          "regles": [
+            "Doublon potentiel (48h)",
+            "Nouveau fournisseur & montant élevé"
+          ]
+        },
+        {
+          "id_ecriture": "4507000449_00040",
+          "fournisseur": "vendorID_0213",
+          "operation": "Record Invoice Receipt",
+          "date_saisie": "2018-12-07T04:24:00Z",
+          "utilisateur": "user_020",
+          "montant": 33096.0,
+          "score_risque": 100.0,
+          "criticite": "Critique",
+          "regles": [
+            "Doublon potentiel (48h)",
+            "Saisie hors habitudes / horaires"
+          ]
+        }
+      ]
+    },
+    "elapsed_sec": 3.51
+  },
+  "training_elapsed_sec": 72.44
+}
