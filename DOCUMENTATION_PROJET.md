@@ -310,8 +310,15 @@ Le serveur charge au démarrage (`lifespan`) `hybrid_pipeline.joblib` et `evalua
 | `POST /api/analyze-csv` | `file` (CSV), `column_mapping` (JSON optionnel), `page`, `page_size` | Parse flexible, applique le mapping, active la protection cold-start si `< 5 %` fournisseurs connus, calcule le PSI de cohérence (`distribution_status`), persiste la session en SQLite et retourne KPIs, graphiques et alertes paginées |
 | `POST /api/analyze-demo` | `page`, `page_size` | Lance la même analyse et persistance SQLite sur `backend/data/bpi_demo_upload.csv` |
 | `GET /api/alerts` | `page`, `page_size`, `criticite`, `statut`, `fournisseur`, `search`, `include_normal`, `sort_by`, `sort_dir` | Filtrage, tri et pagination de la session active + KPIs, `distribution_status` et graphiques |
-| `PATCH /api/alerts/{id_ecriture}/status` | Body `{ statut, motif_fp, commentaire }` | Met à jour le statut (`À vérifier`, `Faux positif`, `Anomalie confirmée`), persiste dans la table `qualifications` SQLite et recalcule KPIs/graphiques |
+| `PATCH /api/alerts/{id_ecriture}/status` | Body `{ statut, motif_fp, commentaire }` | Met à jour le statut (`À vérifier`, `Faux positif`, `Anomalie confirmée`), journalise dans `audit_events`, persiste dans `qualifications` SQLite et recalcule KPIs/graphiques |
+| `POST /api/alerts/bulk-status` | Body `{ alert_ids, statut, motif_fp, commentaire }` | Qualification groupée en masse d'une sélection d'écritures + journalisation `audit_events` + persistance SQLite |
+| `GET /api/audit-trail` | `alert_id` (optionnel), `limit` | Retourne la piste d'audit chronologique des décisions (`old_statut → new_statut`, motif, note, date UTC) |
+| `GET /api/sessions` | — | Liste les grands livres historisés dans SQLite (`filename`, `row_count`, `alerts_30_plus`, `qualified_count`, `is_active`) |
+| `GET /api/sessions/compare` | `base_id`, `target_id` (optionnel) | Compare deux sessions historisées (deltas écritures, alertes `≥ 50`, montant à risque, écart Benford max, nouveaux tiers à risque) |
+| `POST /api/sessions/{session_id}/activate` | `page`, `page_size` | Réactive instantanément une session historisée depuis SQLite avec ses qualifications préservées |
+| `DELETE /api/sessions/{session_id}` | — | Supprime une session historisée SQLite et réactive automatiquement la plus récente restante si besoin |
 | `GET /api/export-report` | `only_qualified`, `include_normal` | Exporte le rapport CSV UTF-8 BOM (`imsi07_rapport_audit.csv`) incluant scores, criticité, badge clôture, statut d'audit, motif, commentaire et explications |
+| `GET /api/export-xlsx` | `only_qualified`, `include_normal` | Génère un classeur Excel multi-onglets formaté (`Synthèse` + `Écritures en alerte`, en-têtes figés, filtres auto, formats `€`) sans jargon technique |
 
 **Persistance SQLite (`backend/db.py` → `backend/audit_sessions.db`)** :
 - Table `sessions` : métadonnées du lot (`filename`, `analyzed_at`, `row_count`, `schema_info_json`, `external_scope_json`, `drift_info_json`, `kpis_json`, `charts_json`, `is_active`).
@@ -343,29 +350,29 @@ Interface React + TypeScript + Tailwind CSS + Recharts, sans jargon technique/ML
   1. `Contrôle des écritures`
   2. `Synthèse & Circuit`
 - **Actions à droite** :
+  - **Sélecteur de session active (`bpi_demo_upload.csv ▾`)** : liste déroulante des grands livres historisés dans SQLite permettant de basculer d'un lot à un autre avec reprise instantanée des qualifications ou de supprimer d'anciennes sessions.
   - `Importer un grand livre (CSV)` : modale Drag & Drop + bouton discret `Utiliser un fichier d'exemple` + écran de correspondance des colonnes.
-  - `Exporter le rapport` : téléchargement direct du CSV qualifié.
+  - **Menu `Exporter ▾`** : export **Classeur Excel (`.xlsx`)** formaté, export **CSV complet** ou **CSV qualifiées uniquement**, et **Imprimer synthèse (PDF)** avec mise en page `@media print`.
   - Bouton engrenage (`⚙`) : modale **Paramètres de contrôle** affichant : *Seuil de matérialité : 500 €*, *Seuil doublon renforcé : 2 000 €*, *Fenêtre doublon : 48 h*, *Suivi période de clôture : 20–31 déc.*, et lorsque disponible sur le lot actif : *Cohérence du lot par rapport à l'historique : Stable / Variation modérée / Variation élevée*.
 
 ### 8.2 Onglet 1 : `Contrôle des écritures` (`EntriesControlPage.tsx`, `AlertDrawer.tsx`)
 - **État vide** : dropzone centrée (`480px`) avec dépôt CSV ou chargement du fichier d'exemple.
 - **Une fois chargé** :
-  1. Bandeau KPI horizontal 4 compartiments (`Écritures`, `Alertes ≥ 50`, `Montant à risque (≥ 30)`, `Qualifiées`).
-  2. Barre de filtres alignée (`h-9`) : recherche (`ID, fournisseur...`), filtre segmenté Criticité (`Tous | Critique | Élevé | Modéré`), sélecteur Statut (`Tous les statuts | À examiner | Anomalie avérée | Écart justifié`).
-  3. Tableau pleine largeur à 6 colonnes (`Indice` avec pastille `6px`, `Écriture` + tag discret `Clôture`, `Fournisseur` + date courte UTC, `Montant` aligné à droite en `tabular-nums`, `Motif` + `+N`, `Statut`) paginé par 25 lignes.
-  4. **Drawer latéral droit (`440px`)** au clic sur une ligne :
-     - En-tête : numéro d'écriture, tag `Clôture 20–31 déc.` si applicable, montant en gros.
-     - Décomposition du score : `Indice de risque` + 2 barres `4px` (`Écart comportemental` et `Points de contrôle`).
-     - `Signaux relevés` nettoyés par `cleanSignalsList` (`auditLabels.ts`) : aucune mention ML/Train, montants en français.
-     - Grille métadonnées 2 colonnes (`Fournisseur`, `Utilisateur` avec `NONE` affiché `Non renseigné`, `Opération`, `Date UTC`, `Catégorie`).
-     - Barre sticky de qualification : `À examiner` / `Anomalie avérée` / `Écart justifié` (motifs : *Commande récurrente*, *Opération de clôture*, *Achat exceptionnel validé*, *Décalage horaire filiale*, *Autre*) + note + bouton `Enregistrer`.
+  1. Bandeau KPI horizontal 4 compartiments (`Écritures`, `Alertes ≥ 50` cliquable, `Montant à risque (≥ 30)`, `Qualifiées` cliquable avec barre de progression et décompte `av. / just.`).
+  2. Barre de filtres alignée (`h-9`, sélecteur customisé `appearance-none`) : recherche (`ID, fournisseur...`), filtre segmenté Criticité (`Tous | Critique | Élevé | Modéré`), sélecteur Statut (`Tous les statuts | À examiner | Anomalie avérée | Écart justifié`), badge fournisseur effaçable (`×`) et bouton `Réinitialiser`.
+  3. **Sélection multiple & triage rapide** : cases à cocher + barre d'action groupée, et boutons discrets au survol de chaque ligne (`✓` Écart justifié, drapeau `Anomalie avérée`).
+  4. Tableau pleine largeur avec indicateur de tri actif (`↑` / `↓`) et sélecteur de pagination `25 / 50 / 100` lignes par page.
+  5. **Drawer latéral droit (`440px`)** au clic sur une ligne :
+     - Navigation clavier (`↑` / `↓`, touches `1` / `2` / `3`, `Échap`) + bouton `Enregistrer` (`Enregistré ✓`) et **`Suiv. →`** (enregistre et passe directement à l'écriture suivante).
+     - En-tête, décomposition `Indice de risque`, `Signaux relevés` nettoyés, lien **`Filtrer →`** sur le fournisseur, et chronologie **`Piste d'audit`** chargée depuis SQLite (`audit_events`).
 
 ### 8.3 Onglet 2 : `Synthèse & Circuit` (`SynthesisCircuitPage.tsx`)
 100 % calculé en direct sur le CSV importé :
-- **Bloc gauche** : graphique horizontal Recharts (*Motifs d'écarts justifiés* si des justifications existent, sinon *Répartition des contrôles*) + compteurs `À examiner`, `Écart justifié`, `En attente (≥ 30)`.
-- **Bloc droit** : `DISTRIBUTION DES ALERTES (INDICE ≥ 30)` affichant uniquement les tranches `30-40` à `90-100`.
-- **Bloc bas** : circuit de contrôle horizontal en 4 étapes :
-  `01 Analyse automatique` → `02 Revue N1 (Contrôleur)` → `03 Investigation N2 (DAF)` → `04 Clôture & Archivage`.
+- **Bloc haut** : *Motifs d'écarts justifiés* / *Répartition des contrôles* + `DISTRIBUTION DES ALERTES (INDICE ≥ 30)`.
+- **Bloc central** : **Top fournisseurs à surveiller** (clic vers tableau filtré) + **Loi de Benford (1er chiffre)** (mise en évidence des écarts `≥ 5 pts`).
+- **Contrôles complémentaires du grand livre** : montants ronds (`≥ 5 k€`), références répétées, saisies week-end hors automate et opérations en période de clôture (`20–31 déc.`).
+- **Comparatif inter-sessions** (lorsque `≥ 2` sessions existent) : deltas volume, alertes `≥ 50`, montant à risque, écart Benford max et nouveaux tiers `≥ 50`.
+- **Circuit de contrôle** en 4 étapes + **Journal des décisions d'audit** des dernières qualifications enregistrées.
 
 ---
 
@@ -379,7 +386,7 @@ Interface React + TypeScript + Tailwind CSS + Recharts, sans jargon technique/ML
 
 ## 10. Tests automatisés (`pytest`) & Vérifications
 
-Fichier `backend/tests/test_api_and_leakage.py` (`9 tests`, avec isolation automatique de `DB_PATH` dans `tmp_path`) :
+Fichier `backend/tests/test_api_and_leakage.py` (`11 tests`, avec isolation automatique de `DB_PATH` dans `tmp_path`) :
 1. `test_feature_extractor_zero_leakage_and_cold_start` : vérifie qu'un `.transform()` sur des entités inconnues ne modifie aucune statistique Train et applique le fallback cold-start.
 2. `test_rule_engine_all_four_rules_and_batch_exclusion` : valide les 4 règles métier et l'exclusion des comptes `batch_`.
 3. `test_user_timezone_habits_materiality_cap_and_closing_badge` : vérifie l'apprentissage de la plage horaire par utilisateur (`user_asia` vs `user_eu`), le plafonnement `< 500 €` (`≤ 49,9`) et `is_closing_period`.
@@ -389,6 +396,8 @@ Fichier `backend/tests/test_api_and_leakage.py` (`9 tests`, avec isolation autom
 7. `test_sqlite_persistence_across_restarts` : vérifie la sauvegarde d'une session et d'une qualification en SQLite, la remise à zéro de l'état mémoire, puis la restauration complète au redémarrage via `lifespan`.
 8. `test_batch_drift_non_applicable_on_small_or_external` : vérifie que `distribution_status` vaut `"non_applicable"` sur un lot `< 100` lignes.
 9. `test_critique_synergy_boost_respects_materiality` : vérifie que le boost de synergie (`ml=85, rule=58`) dépasse `75` pour `25 000 €` tout en respectant le plafond `≤ 49,9` sous `500 €`.
+10. `test_session_history_switch_bulk_triage_and_benford` : vérifie `charts.benford_digits`, `POST /api/alerts/bulk-status`, `GET /api/sessions`, la bascule entre sessions via `POST /api/sessions/{id}/activate` avec conservation des qualifications, et le rejet 404 d'une session inexistante.
+11. `test_audit_trail_accounting_checks_compare_delete_and_xlsx` : vérifie les métriques déterministes `accounting_checks`, la piste chronologique `GET /api/audit-trail`, le comparatif `GET /api/sessions/compare`, le classeur multi-onglets `GET /api/export-xlsx` sans jargon ML et la suppression `DELETE /api/sessions/{id}`.
 
 ---
 

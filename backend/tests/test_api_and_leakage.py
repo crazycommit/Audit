@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import sys
 from pathlib import Path
@@ -499,3 +500,171 @@ def test_critique_synergy_boost_respects_materiality():
     )
     assert cap_micro[0] == True  # noqa: E712
     assert fin_micro[0] <= 49.9
+
+
+def test_session_history_switch_bulk_triage_and_benford():
+    from main import app
+
+    csv_batch_1 = (
+        "id_ecriture,fournisseur,categorie,type_doc,operation,date_saisie,utilisateur,montant\n"
+        "S1_A,NEW_B1_V1,CAT,PO,Record Invoice Receipt,2018-12-24T02:30:00Z,user_b1,9850.0\n"
+        "S1_B,NEW_B1_V2,CAT,PO,Record Invoice Receipt,2018-12-24T02:35:00Z,user_b1,19750.0\n"
+        "S1_C,NEW_B1_V3,CAT,PO,Record Invoice Receipt,2018-12-24T10:00:00Z,user_b1,420.0\n"
+    ).encode("utf-8")
+
+    csv_batch_2 = (
+        "id_ecriture,fournisseur,categorie,type_doc,operation,date_saisie,utilisateur,montant\n"
+        "S2_A,NEW_B2_V1,CAT,PO,Record Invoice Receipt,2018-11-12T22:15:00Z,user_b2,29900.0\n"
+        "S2_B,NEW_B2_V2,CAT,PO,Record Invoice Receipt,2018-11-12T10:15:00Z,user_b2,3500.0\n"
+    ).encode("utf-8")
+
+    with TestClient(app) as client:
+        r1 = client.post(
+            "/api/analyze-csv?include_normal=true",
+            files={"file": ("lot_un.csv", csv_batch_1, "text/csv")},
+        )
+        assert r1.status_code == 200
+        b1 = r1.json()
+        sid1 = b1["session_id"]
+        assert sid1 is not None
+        benford = b1["charts"]["benford_digits"]
+        assert len(benford) == 9
+        assert abs(sum(d["actual_pct"] for d in benford) - 100.0) < 0.2
+
+        alerts_1 = client.get("/api/alerts?include_normal=true").json()["alerts"]["items"]
+        target_ids = [a["alert_id"] for a in alerts_1[:2]]
+        assert len(target_ids) == 2
+
+        bulk_res = client.post(
+            "/api/alerts/bulk-status",
+            json={
+                "alert_ids": target_ids,
+                "statut": "Faux positif",
+                "motif_fp": "Opération de clôture",
+                "commentaire": "Validé en revue groupée",
+            },
+        )
+        assert bulk_res.status_code == 200
+        assert bulk_res.json()["updated_count"] == 2
+
+        r2 = client.post(
+            "/api/analyze-csv",
+            files={"file": ("lot_deux.csv", csv_batch_2, "text/csv")},
+        )
+        assert r2.status_code == 200
+        sid2 = r2.json()["session_id"]
+        assert sid2 != sid1
+
+        sess_res = client.get("/api/sessions")
+        assert sess_res.status_code == 200
+        sess_body = sess_res.json()
+        assert sess_body["active_session_id"] == sid2
+        sessions_by_id = {s["session_id"]: s for s in sess_body["sessions"]}
+        assert sid1 in sessions_by_id and sid2 in sessions_by_id
+        assert sessions_by_id[sid1]["filename"] == "lot_un.csv"
+
+        act_res = client.post(f"/api/sessions/{sid1}/activate")
+        assert act_res.status_code == 200
+        act_body = act_res.json()
+        assert act_body["session_id"] == sid1
+        assert act_body["filename"] == "lot_un.csv"
+
+        restored_items = client.get("/api/alerts?include_normal=true").json()["alerts"]["items"]
+        restored_map = {item["alert_id"]: item for item in restored_items}
+        for uid in target_ids:
+            assert restored_map[uid]["statut_audit"] == "Faux positif"
+            assert restored_map[uid]["motif_fp"] == "Opération de clôture"
+
+        missing_res = client.post("/api/sessions/999999/activate")
+        assert missing_res.status_code == 404
+
+
+def test_audit_trail_accounting_checks_compare_delete_and_xlsx():
+    from openpyxl import load_workbook
+    from main import app
+
+    csv_base = (
+        "id_ecriture,fournisseur,categorie,type_doc,operation,date_saisie,utilisateur,montant\n"
+        "DUP_REF,V_BASE_1,CAT,PO,Record Invoice Receipt,2018-12-22T10:00:00Z,user_wk,10000.0\n"
+        "DUP_REF,V_BASE_1,CAT,PO,Record Invoice Receipt,2018-12-22T11:00:00Z,user_wk,10000.0\n"
+        "NOR_1,V_BASE_2,CAT,PO,Record Invoice Receipt,2018-12-10T10:00:00Z,user_ok,250.0\n"
+    ).encode("utf-8")
+
+    csv_target = (
+        "id_ecriture,fournisseur,categorie,type_doc,operation,date_saisie,utilisateur,montant\n"
+        "TGT_1,V_NEW_HIGH,CAT,PO,Record Invoice Receipt,2018-12-24T02:30:00Z,user_tg,35000.0\n"
+        "TGT_2,V_NEW_HIGH,CAT,PO,Record Invoice Receipt,2018-12-24T02:32:00Z,user_tg,35000.0\n"
+        "TGT_3,V_BASE_2,CAT,PO,Record Invoice Receipt,2018-12-11T10:00:00Z,user_ok,410.0\n"
+        "TGT_4,V_BASE_2,CAT,PO,Record Invoice Receipt,2018-12-12T10:00:00Z,user_ok,520.0\n"
+    ).encode("utf-8")
+
+    with TestClient(app) as client:
+        r_base = client.post(
+            "/api/analyze-csv",
+            files={"file": ("base_q3.csv", csv_base, "text/csv")},
+        )
+        assert r_base.status_code == 200
+        b_json = r_base.json()
+        sid_base = b_json["session_id"]
+        checks = b_json["charts"]["accounting_checks"]
+        assert checks["round_amounts_count"] == 2
+        assert checks["duplicate_refs_count"] == 1
+        assert checks["weekend_manual_count"] == 2
+        assert checks["closing_period_count"] == 2
+
+        base_items = client.get("/api/alerts?include_normal=true").json()["alerts"]["items"]
+        target_uid = base_items[0]["alert_id"]
+
+        p1 = client.patch(
+            f"/api/alerts/{target_uid}/status",
+            json={"statut": "Anomalie confirmée", "commentaire": "Première passe"},
+        )
+        assert p1.status_code == 200
+        p2 = client.patch(
+            f"/api/alerts/{target_uid}/status",
+            json={
+                "statut": "Faux positif",
+                "motif_fp": "Achat exceptionnel validé",
+                "commentaire": "Pièce justificative reçue",
+            },
+        )
+        assert p2.status_code == 200
+
+        trail = client.get(f"/api/audit-trail?alert_id={target_uid}").json()["events"]
+        assert len(trail) == 2
+        assert trail[0]["old_statut"] == "Anomalie confirmée"
+        assert trail[0]["new_statut"] == "Faux positif"
+        assert trail[1]["old_statut"] == "À vérifier"
+        assert trail[1]["new_statut"] == "Anomalie confirmée"
+
+        r_target = client.post(
+            "/api/analyze-csv",
+            files={"file": ("target_q4.csv", csv_target, "text/csv")},
+        )
+        assert r_target.status_code == 200
+        sid_target = r_target.json()["session_id"]
+
+        cmp_res = client.get(f"/api/sessions/compare?base_id={sid_base}")
+        assert cmp_res.status_code == 200
+        cmp_body = cmp_res.json()
+        assert cmp_body["base"]["session_id"] == sid_base
+        assert cmp_body["target"]["session_id"] == sid_target
+        assert cmp_body["deltas"]["ecritures"] == 1
+        assert any(v["fournisseur"] == "V_NEW_HIGH" for v in cmp_body["new_risky_vendors"])
+
+        xlsx_res = client.get("/api/export-xlsx")
+        assert xlsx_res.status_code == 200
+        assert xlsx_res.content[:2] == b"PK"
+        wb = load_workbook(io.BytesIO(xlsx_res.content))
+        assert "Synthèse" in wb.sheetnames
+        assert "Écritures en alerte" in wb.sheetnames
+        ws_alerts = wb["Écritures en alerte"]
+        header_row = [c.value for c in ws_alerts[1]]
+        assert "Écart comportemental" in header_row
+        assert not any("ML" in str(h) for h in header_row)
+
+        del_res = client.delete(f"/api/sessions/{sid_target}")
+        assert del_res.status_code == 200
+        del_body = del_res.json()
+        assert del_body["active_session_id"] == sid_base
+        assert all(s["session_id"] != sid_target for s in del_body["sessions"])

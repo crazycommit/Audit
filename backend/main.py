@@ -7,6 +7,7 @@ import io
 import json
 import math
 import re
+from collections import Counter
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,9 +18,23 @@ import pandas as pd
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill
+from openpyxl.utils import get_column_letter
 from pydantic import BaseModel, Field
 
-from db import init_db, load_latest_session, persist_qualifications, save_session
+from db import (
+    activate_session,
+    delete_session,
+    get_audit_trail,
+    init_db,
+    list_sessions,
+    load_latest_session,
+    load_session_snapshot,
+    log_audit_events,
+    persist_qualifications,
+    save_session,
+)
 from engine.model import CRITICALITY_THRESHOLDS, HybridAnomalyDetector
 
 BACKEND_DIR = Path(__file__).resolve().parent
@@ -53,6 +68,13 @@ class AlertStatusUpdateRequest(BaseModel):
     commentaire: Optional[str] = Field(default="", max_length=1000)
 
 
+class BulkAlertStatusUpdateRequest(BaseModel):
+    alert_ids: List[str] = Field(..., min_length=1, max_length=500)
+    statut: AuditStatus
+    motif_fp: Optional[str] = Field(default=None, max_length=120)
+    commentaire: Optional[str] = Field(default="", max_length=1000)
+
+
 class AppState:
     detector: Optional[HybridAnomalyDetector] = None
     evaluation_report: Dict[str, Any] = {}
@@ -77,9 +99,7 @@ def _load_artifacts() -> None:
         state.evaluation_report = json.loads(REPORT_PATH.read_text(encoding="utf-8"))
 
 
-def _restore_persisted_session() -> None:
-    init_db(DB_PATH)
-    restored = load_latest_session(DB_PATH)
+def _hydrate_state_from_session(restored: Optional[Dict[str, Any]]) -> None:
     if restored is None:
         state.session_id = None
         state.alerts_records = []
@@ -100,6 +120,12 @@ def _restore_persisted_session() -> None:
     state.alert_index_by_uid = {
         r["alert_id"]: idx for idx, r in enumerate(state.alerts_records)
     }
+
+
+def _restore_persisted_session() -> None:
+    init_db(DB_PATH)
+    restored = load_latest_session(DB_PATH)
+    _hydrate_state_from_session(restored)
 
 
 @asynccontextmanager
@@ -498,8 +524,84 @@ def _compute_kpis_and_charts() -> Dict[str, Any]:
             "top_vendors": top_vendors[:10],
             "rules_breakdown": rules_breakdown,
             "fp_by_reason": fp_by_reason,
+            "benford_digits": _compute_benford_digits(records),
+            "accounting_checks": _compute_accounting_checks(records),
         },
     }
+
+
+def _compute_accounting_checks(records: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Compute deterministic ledger integrity metrics without external weights."""
+    round_amounts_count = 0
+    round_amounts_total = 0.0
+    weekend_manual_count = 0
+    closing_period_count = 0
+    closing_period_amount = 0.0
+    id_counts: Counter = Counter()
+
+    for r in records:
+        amt = float(r.get("montant") or 0.0)
+        if amt >= 5000.0 and abs(amt - round(amt / 1000.0) * 1000.0) < 0.01:
+            round_amounts_count += 1
+            round_amounts_total += amt
+
+        eid = str(r.get("id_ecriture") or "").strip()
+        if eid:
+            id_counts[eid] += 1
+
+        user_low = str(r.get("utilisateur") or "").lower()
+        dt_str = str(r.get("date_saisie") or "")
+        if dt_str and "batch_" not in user_low:
+            try:
+                dt_obj = datetime.fromisoformat(dt_str.replace("Z", "+00:00"))
+                if dt_obj.weekday() >= 5:
+                    weekend_manual_count += 1
+            except ValueError:
+                pass
+
+        if r.get("is_closing_period"):
+            closing_period_count += 1
+            closing_period_amount += amt
+
+    duplicate_refs_count = sum(1 for c in id_counts.values() if c > 1)
+    return {
+        "round_amounts_count": round_amounts_count,
+        "round_amounts_total": round(round_amounts_total, 2),
+        "duplicate_refs_count": duplicate_refs_count,
+        "weekend_manual_count": weekend_manual_count,
+        "closing_period_count": closing_period_count,
+        "closing_period_amount": round(closing_period_amount, 2),
+    }
+
+
+def _compute_benford_digits(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Compute first-digit empirical distribution vs theoretical Benford's Law."""
+    digit_counts: Dict[int, int] = {d: 0 for d in range(1, 10)}
+    valid_count = 0
+    for r in records:
+        amt = float(r.get("montant") or 0.0)
+        if amt <= 0.0:
+            continue
+        trimmed = f"{amt:.8f}".lstrip("0.")
+        if trimmed and trimmed[0].isdigit() and trimmed[0] != "0":
+            digit = int(trimmed[0])
+            digit_counts[digit] += 1
+            valid_count += 1
+
+    result: List[Dict[str, Any]] = []
+    for d in range(1, 10):
+        expected_pct = float(np.log10(1.0 + 1.0 / d) * 100.0)
+        actual_pct = (digit_counts[d] / valid_count * 100.0) if valid_count > 0 else 0.0
+        result.append(
+            {
+                "digit": str(d),
+                "actual_pct": round(actual_pct, 2),
+                "expected_pct": round(expected_pct, 2),
+                "deviation_pct": round(actual_pct - expected_pct, 2) if valid_count > 0 else 0.0,
+                "count": digit_counts[d],
+            }
+        )
+    return result
 
 
 def _filter_and_paginate_alerts(
@@ -646,6 +748,7 @@ def _run_analysis_on_bytes(
     )
     paginated = _filter_and_paginate_alerts(page=page, page_size=page_size)
     return {
+        "session_id": state.session_id,
         "filename": filename,
         "analyzed_at": state.analyzed_at,
         "schema_validation": schema_info,
@@ -755,6 +858,7 @@ def get_alerts(
         sort_dir=sort_dir,
     )
     return {
+        "session_id": state.session_id,
         "filename": state.filename,
         "analyzed_at": state.analyzed_at,
         "schema_validation": state.schema_info,
@@ -764,6 +868,268 @@ def get_alerts(
         "kpis": summary["kpis"],
         "charts": summary["charts"],
         "alerts": paginated,
+    }
+
+
+def _apply_status_to_record(
+    rec: Dict[str, Any],
+    statut: AuditStatus,
+    motif_fp: Optional[str],
+    commentaire: Optional[str],
+    now_iso: str,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    old_statut = str(rec.get("statut_audit") or "À vérifier")
+    rec["statut_audit"] = statut
+    rec["motif_fp"] = motif_fp if statut == "Faux positif" else None
+    rec["commentaire"] = (commentaire or "").strip()
+    rec["date_qualification"] = now_iso
+    if statut == "Faux positif":
+        rec["etape_controle"] = "Boucle de rétroaction (FP qualifié)"
+    elif statut == "Anomalie confirmée":
+        rec["etape_controle"] = "Clôturé — Anomalie confirmée"
+    else:
+        rec["etape_controle"] = (
+            "Investigation N2"
+            if rec["criticite"] in ("Critique", "Élevé")
+            else "Triage N1"
+        )
+    event = {
+        "alert_id": rec["alert_id"],
+        "id_ecriture": rec["id_ecriture"],
+        "fournisseur": rec["fournisseur"],
+        "montant": rec["montant"],
+        "old_statut": old_statut,
+        "new_statut": statut,
+        "motif_fp": rec["motif_fp"],
+        "commentaire": rec["commentaire"],
+        "changed_at": now_iso,
+    }
+    return rec, event
+
+
+def _commit_qualification_updates(
+    matched_indices: List[int],
+    statut: AuditStatus,
+    motif_fp: Optional[str],
+    commentaire: Optional[str],
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    updated_items: List[Dict[str, Any]] = []
+    audit_events: List[Dict[str, Any]] = []
+    for idx in matched_indices:
+        updated_rec, ev = _apply_status_to_record(
+            state.alerts_records[idx],
+            statut=statut,
+            motif_fp=motif_fp,
+            commentaire=commentaire,
+            now_iso=now_iso,
+        )
+        updated_items.append(updated_rec)
+        audit_events.append(ev)
+
+    summary = _compute_kpis_and_charts()
+    if state.session_id is not None:
+        persist_qualifications(
+            DB_PATH,
+            session_id=state.session_id,
+            updated_records=updated_items,
+            kpis=summary["kpis"],
+            charts=summary["charts"],
+        )
+        log_audit_events(
+            DB_PATH,
+            session_id=state.session_id,
+            events=audit_events,
+        )
+    return updated_items, summary
+
+
+@app.get("/api/sessions")
+def get_sessions() -> Dict[str, Any]:
+    return {
+        "sessions": list_sessions(DB_PATH),
+        "active_session_id": state.session_id,
+    }
+
+
+@app.get("/api/sessions/compare")
+def compare_sessions(
+    base_id: int = Query(..., ge=1),
+    target_id: Optional[int] = Query(default=None, ge=1),
+) -> Dict[str, Any]:
+    resolved_target = target_id if target_id is not None else state.session_id
+    if resolved_target is None:
+        raise HTTPException(status_code=404, detail="Aucune session cible active.")
+
+    base = load_session_snapshot(DB_PATH, base_id)
+    target = load_session_snapshot(DB_PATH, resolved_target)
+    if base is None or target is None:
+        raise HTTPException(status_code=404, detail="Session introuvable pour la comparaison.")
+
+    base_kpis = base["kpis"]
+    target_kpis = target["kpis"]
+    base_benford = _compute_benford_digits(base["records"])
+    target_benford = _compute_benford_digits(target["records"])
+    base_max_dev = max((abs(d["deviation_pct"]) for d in base_benford), default=0.0)
+    target_max_dev = max((abs(d["deviation_pct"]) for d in target_benford), default=0.0)
+
+    base_high_vendors = {
+        str(r["fournisseur"])
+        for r in base["records"]
+        if r.get("criticite") in ("Critique", "Élevé")
+    }
+    new_vendor_stats: Dict[str, Dict[str, Any]] = {}
+    for r in target["records"]:
+        if r.get("criticite") not in ("Critique", "Élevé"):
+            continue
+        v = str(r["fournisseur"])
+        if v in base_high_vendors:
+            continue
+        if v not in new_vendor_stats:
+            new_vendor_stats[v] = {
+                "fournisseur": v,
+                "nb_critiques_elevees": 0,
+                "montant_risque": 0.0,
+            }
+        new_vendor_stats[v]["nb_critiques_elevees"] += 1
+        new_vendor_stats[v]["montant_risque"] += float(r.get("montant") or 0.0)
+
+    new_risky_vendors = sorted(
+        [
+            {
+                "fournisseur": item["fournisseur"],
+                "nb_critiques_elevees": item["nb_critiques_elevees"],
+                "montant_risque": round(item["montant_risque"], 2),
+            }
+            for item in new_vendor_stats.values()
+        ],
+        key=lambda x: (x["nb_critiques_elevees"], x["montant_risque"]),
+        reverse=True,
+    )[:6]
+
+    return {
+        "base": {
+            "session_id": base["session_id"],
+            "filename": base["filename"],
+            "total_ecritures": int(base_kpis.get("total_ecritures", 0)),
+            "nb_critiques_elevees": int(base_kpis.get("nb_critiques_elevees", 0)),
+            "montant_a_risque": float(base_kpis.get("montant_a_risque", 0.0)),
+            "max_benford_deviation": round(base_max_dev, 2),
+        },
+        "target": {
+            "session_id": target["session_id"],
+            "filename": target["filename"],
+            "total_ecritures": int(target_kpis.get("total_ecritures", 0)),
+            "nb_critiques_elevees": int(target_kpis.get("nb_critiques_elevees", 0)),
+            "montant_a_risque": float(target_kpis.get("montant_a_risque", 0.0)),
+            "max_benford_deviation": round(target_max_dev, 2),
+        },
+        "deltas": {
+            "ecritures": int(target_kpis.get("total_ecritures", 0)) - int(base_kpis.get("total_ecritures", 0)),
+            "alertes_50": int(target_kpis.get("nb_critiques_elevees", 0)) - int(base_kpis.get("nb_critiques_elevees", 0)),
+            "montant_a_risque": round(
+                float(target_kpis.get("montant_a_risque", 0.0)) - float(base_kpis.get("montant_a_risque", 0.0)),
+                2,
+            ),
+            "benford_max_pts": round(target_max_dev - base_max_dev, 2),
+        },
+        "new_risky_vendors": new_risky_vendors,
+    }
+
+
+@app.delete("/api/sessions/{session_id}")
+def remove_saved_session(session_id: int) -> Dict[str, Any]:
+    deleted = delete_session(DB_PATH, session_id)
+    if not deleted:
+        raise HTTPException(
+            status_code=404, detail=f"Session {session_id} introuvable."
+        )
+    if state.session_id == session_id:
+        _restore_persisted_session()
+    return {
+        "deleted_session_id": session_id,
+        "active_session_id": state.session_id,
+        "sessions": list_sessions(DB_PATH),
+    }
+
+
+@app.post("/api/sessions/{session_id}/activate")
+def activate_saved_session(
+    session_id: int,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=200),
+) -> Dict[str, Any]:
+    restored = activate_session(DB_PATH, session_id)
+    if restored is None:
+        raise HTTPException(
+            status_code=404, detail=f"Session {session_id} introuvable."
+        )
+    _hydrate_state_from_session(restored)
+    summary = _compute_kpis_and_charts()
+    paginated = _filter_and_paginate_alerts(page=page, page_size=page_size)
+    return {
+        "session_id": state.session_id,
+        "filename": state.filename,
+        "analyzed_at": state.analyzed_at,
+        "schema_validation": state.schema_info,
+        "external_scope": state.external_scope,
+        "distribution_status": state.drift_info.get("distribution_status", "non_applicable"),
+        "drift_info": state.drift_info,
+        "kpis": summary["kpis"],
+        "charts": summary["charts"],
+        "alerts": paginated,
+    }
+
+
+@app.get("/api/audit-trail")
+def fetch_audit_trail(
+    alert_id: Optional[str] = Query(default=None),
+    limit: int = Query(default=30, ge=1, le=200),
+) -> Dict[str, Any]:
+    if state.session_id is None:
+        return {"events": []}
+    return {
+        "events": get_audit_trail(
+            DB_PATH,
+            session_id=state.session_id,
+            alert_id=alert_id,
+            limit=limit,
+        )
+    }
+
+
+@app.post("/api/alerts/bulk-status")
+def bulk_update_alert_status(
+    payload: BulkAlertStatusUpdateRequest,
+) -> Dict[str, Any]:
+    if not state.alerts_records:
+        raise HTTPException(status_code=404, detail="Aucune session d'analyse active.")
+
+    matched_indices: List[int] = []
+    seen_indices: set = set()
+    for uid in payload.alert_ids:
+        if uid in state.alert_index_by_uid:
+            idx = state.alert_index_by_uid[uid]
+            if idx not in seen_indices:
+                seen_indices.add(idx)
+                matched_indices.append(idx)
+
+    if not matched_indices:
+        raise HTTPException(
+            status_code=404, detail="Aucune des alertes sélectionnées n'existe dans la session active."
+        )
+
+    updated_items, summary = _commit_qualification_updates(
+        matched_indices=matched_indices,
+        statut=payload.statut,
+        motif_fp=payload.motif_fp,
+        commentaire=payload.commentaire,
+    )
+    return {
+        "updated_count": len(updated_items),
+        "updated_ids": [r["alert_id"] for r in updated_items],
+        "kpis": summary["kpis"],
+        "charts": summary["charts"],
     }
 
 
@@ -789,35 +1155,12 @@ def update_alert_status(
             status_code=404, detail=f"Alerte '{id_ecriture}' introuvable dans la session active."
         )
 
-    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    updated_items: List[Dict[str, Any]] = []
-    for idx in matched_indices:
-        rec = state.alerts_records[idx]
-        rec["statut_audit"] = payload.statut
-        rec["motif_fp"] = payload.motif_fp if payload.statut == "Faux positif" else None
-        rec["commentaire"] = (payload.commentaire or "").strip()
-        rec["date_qualification"] = now_iso
-        if payload.statut == "Faux positif":
-            rec["etape_controle"] = "Boucle de rétroaction (FP qualifié)"
-        elif payload.statut == "Anomalie confirmée":
-            rec["etape_controle"] = "Clôturé — Anomalie confirmée"
-        else:
-            rec["etape_controle"] = (
-                "Investigation N2"
-                if rec["criticite"] in ("Critique", "Élevé")
-                else "Triage N1"
-            )
-        updated_items.append(rec)
-
-    summary = _compute_kpis_and_charts()
-    if state.session_id is not None:
-        persist_qualifications(
-            DB_PATH,
-            session_id=state.session_id,
-            updated_records=updated_items,
-            kpis=summary["kpis"],
-            charts=summary["charts"],
-        )
+    updated_items, summary = _commit_qualification_updates(
+        matched_indices=matched_indices,
+        statut=payload.statut,
+        motif_fp=payload.motif_fp,
+        commentaire=payload.commentaire,
+    )
     return {
         "updated": updated_items[0],
         "updated_count": len(updated_items),
@@ -882,5 +1225,143 @@ def export_report(
         media_type="text/csv; charset=utf-8",
         headers={
             "Content-Disposition": 'attachment; filename="imsi07_rapport_audit.csv"'
+        },
+    )
+
+
+def _display_status_fr(statut: str) -> str:
+    return {
+        "À vérifier": "À examiner",
+        "Faux positif": "Écart justifié",
+        "Anomalie confirmée": "Anomalie avérée",
+    }.get(statut, statut)
+
+
+@app.get("/api/export-xlsx")
+def export_xlsx(
+    only_qualified: bool = Query(default=False),
+    include_normal: bool = Query(default=False),
+) -> StreamingResponse:
+    if not state.alerts_records:
+        raise HTTPException(
+            status_code=404, detail="Aucune donnée analysée à exporter."
+        )
+
+    summary = _compute_kpis_and_charts()
+    kpis = summary["kpis"]
+    charts = summary["charts"]
+    checks = charts.get("accounting_checks", {})
+
+    wb = Workbook()
+    header_fill = PatternFill(start_color="09090B", end_color="09090B", fill_type="solid")
+    header_font = Font(color="FFFFFF", bold=True, size=10)
+    bold_font = Font(bold=True, size=10)
+
+    ws_sum = wb.active
+    ws_sum.title = "Synthèse"
+    ws_sum.append(["AuditLedger — Rapport de contrôle comptable", state.filename or ""])
+    ws_sum["A1"].font = Font(bold=True, size=12)
+    ws_sum.append(["Date d'analyse (UTC)", state.analyzed_at or ""])
+    ws_sum.append([])
+    ws_sum.append(["Indicateur", "Valeur"])
+    for cell in ws_sum[4]:
+        cell.fill = header_fill
+        cell.font = header_font
+
+    kpi_rows = [
+        ("Écritures analysées", kpis.get("total_ecritures", 0)),
+        ("Alertes (indice >= 30)", kpis.get("nb_alertes", 0)),
+        ("Alertes prioritaires (indice >= 50)", kpis.get("nb_critiques_elevees", 0)),
+        ("Montant à risque (EUR)", kpis.get("montant_a_risque", 0.0)),
+        ("Montant en attente (EUR)", kpis.get("montant_en_attente", 0.0)),
+        ("Écritures qualifiées", kpis.get("nb_qualifiees", 0)),
+        ("Anomalies avérées", kpis.get("nb_anomalies_confirmees", 0)),
+        ("Écarts justifiés", kpis.get("nb_faux_positifs", 0)),
+        ("Montants ronds >= 5 000 EUR", checks.get("round_amounts_count", 0)),
+        ("Références répétées", checks.get("duplicate_refs_count", 0)),
+        ("Saisies week-end (hors automate)", checks.get("weekend_manual_count", 0)),
+        ("Écritures en période de clôture (20–31 déc.)", checks.get("closing_period_count", 0)),
+    ]
+    for label, val in kpi_rows:
+        ws_sum.append([label, val])
+        if isinstance(val, float):
+            ws_sum.cell(row=ws_sum.max_row, column=2).number_format = '#,##0.00 "€"'
+
+    ws_sum.append([])
+    ws_sum.append(["Top fournisseurs à surveiller", "Alertes", "Crit. / Élev.", "Montant à risque (EUR)"])
+    for cell in ws_sum[ws_sum.max_row]:
+        cell.fill = header_fill
+        cell.font = header_font
+    for v in charts.get("top_vendors", []):
+        ws_sum.append([v["fournisseur"], v["nb_alertes"], v["nb_critiques_elevees"], v["montant_risque"]])
+        ws_sum.cell(row=ws_sum.max_row, column=4).number_format = '#,##0.00 "€"'
+
+    ws_sum.column_dimensions["A"].width = 44
+    ws_sum.column_dimensions["B"].width = 22
+    ws_sum.column_dimensions["C"].width = 16
+    ws_sum.column_dimensions["D"].width = 24
+
+    ws_alerts = wb.create_sheet(title="Écritures en alerte")
+    headers = [
+        "Indice de risque",
+        "Priorité",
+        "Écriture",
+        "Date UTC",
+        "Fournisseur",
+        "Montant (EUR)",
+        "Écart comportemental",
+        "Points de contrôle",
+        "Clôture 20–31 déc.",
+        "Statut",
+        "Motif justifié",
+        "Note d'audit",
+        "Signaux relevés",
+    ]
+    ws_alerts.append(headers)
+    for cell in ws_alerts[1]:
+        cell.fill = header_fill
+        cell.font = header_font
+
+    rows = state.alerts_records
+    if not include_normal:
+        rows = [r for r in rows if r["is_alert"]]
+    if only_qualified:
+        rows = [r for r in rows if r["statut_audit"] != "À vérifier"]
+
+    for r in rows:
+        ws_alerts.append(
+            [
+                float(r["score_risque"]),
+                r["criticite"],
+                r["id_ecriture"],
+                r["date_saisie"],
+                r["fournisseur"],
+                float(r["montant"]),
+                float(r["score_ml"]),
+                float(r["score_regles"]),
+                "Oui" if r.get("is_closing_period") else "Non",
+                _display_status_fr(str(r.get("statut_audit") or "À vérifier")),
+                r.get("motif_fp") or "",
+                r.get("commentaire") or "",
+                " | ".join(r.get("explications", [])),
+            ]
+        )
+        ws_alerts.cell(row=ws_alerts.max_row, column=1).font = bold_font
+        ws_alerts.cell(row=ws_alerts.max_row, column=6).number_format = '#,##0.00 "€"'
+
+    ws_alerts.freeze_panes = "A2"
+    ws_alerts.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{max(ws_alerts.max_row, 1)}"
+    col_widths = [16, 12, 20, 22, 18, 18, 20, 18, 18, 16, 24, 28, 60]
+    for idx, width in enumerate(col_widths, start=1):
+        ws_alerts.column_dimensions[get_column_letter(idx)].width = width
+
+    out_stream = io.BytesIO()
+    wb.save(out_stream)
+    out_stream.seek(0)
+    return StreamingResponse(
+        out_stream,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": 'attachment; filename="auditledger_rapport.xlsx"'
         },
     )

@@ -1,10 +1,14 @@
 import type {
   AlertRecord,
   AnalysisResponse,
+  AuditEvent,
   BackendAuditStatus,
   ChartData,
   HealthResponse,
   KPIs,
+  SessionComparison,
+  SessionSummary,
+  SessionsResponse,
 } from '../types'
 
 const API_BASE = '/api'
@@ -67,6 +71,7 @@ export interface AlertFilterParams {
   pageSize?: number
   criticite?: string
   statut?: string
+  fournisseur?: string
   search?: string
   sortBy?: string
   sortDir?: 'asc' | 'desc'
@@ -84,6 +89,7 @@ export async function fetchAlerts(
   if (params.statut && params.statut !== 'Tous') {
     sp.set('statut', params.statut)
   }
+  if (params.fournisseur) sp.set('fournisseur', params.fournisseur)
   if (params.search) sp.set('search', params.search)
   if (params.sortBy) sp.set('sort_by', params.sortBy)
   if (params.sortDir) sp.set('sort_dir', params.sortDir)
@@ -116,6 +122,81 @@ export async function updateAlertStatus(
   return handleResponse(res)
 }
 
-export function getExportReportUrl(): string {
-  return `${API_BASE}/export-report`
+export async function fetchSessions(): Promise<SessionsResponse> {
+  const res = await fetch(`${API_BASE}/sessions`)
+  return handleResponse<SessionsResponse>(res)
+}
+
+export async function activateSession(
+  sessionId: number,
+  page = 1,
+  pageSize = 25,
+): Promise<AnalysisResponse> {
+  const res = await fetch(
+    `${API_BASE}/sessions/${sessionId}/activate?page=${page}&page_size=${pageSize}`,
+    { method: 'POST' },
+  )
+  return handleResponse<AnalysisResponse>(res)
+}
+
+export async function deleteSession(sessionId: number): Promise<{
+  deleted_session_id: number
+  active_session_id: number | null
+  sessions: SessionSummary[]
+}> {
+  const res = await fetch(`${API_BASE}/sessions/${sessionId}`, {
+    method: 'DELETE',
+  })
+  return handleResponse(res)
+}
+
+export async function compareSessions(
+  baseId: number,
+  targetId?: number,
+): Promise<SessionComparison> {
+  const sp = new URLSearchParams({ base_id: String(baseId) })
+  if (targetId !== undefined) sp.set('target_id', String(targetId))
+  const res = await fetch(`${API_BASE}/sessions/compare?${sp.toString()}`)
+  return handleResponse<SessionComparison>(res)
+}
+
+export async function fetchAuditTrail(
+  alertId?: string,
+  limit = 30,
+): Promise<{ events: AuditEvent[] }> {
+  const sp = new URLSearchParams({ limit: String(limit) })
+  if (alertId) sp.set('alert_id', alertId)
+  const res = await fetch(`${API_BASE}/audit-trail?${sp.toString()}`)
+  return handleResponse<{ events: AuditEvent[] }>(res)
+}
+
+export async function bulkUpdateAlertStatus(payload: {
+  alert_ids: string[]
+  statut: BackendAuditStatus
+  motif_fp?: string | null
+  commentaire?: string
+}): Promise<{
+  updated_count: number
+  updated_ids: string[]
+  kpis: KPIs
+  charts: ChartData
+}> {
+  const res = await fetch(`${API_BASE}/alerts/bulk-status`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  return handleResponse(res)
+}
+
+export function getExportReportUrl(onlyQualified = false): string {
+  return onlyQualified
+    ? `${API_BASE}/export-report?only_qualified=true`
+    : `${API_BASE}/export-report`
+}
+
+export function getExportXlsxUrl(onlyQualified = false): string {
+  return onlyQualified
+    ? `${API_BASE}/export-xlsx?only_qualified=true`
+    : `${API_BASE}/export-xlsx`
 }

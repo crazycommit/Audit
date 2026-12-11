@@ -60,6 +60,23 @@ def init_db(db_path: Path) -> None:
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (session_id, alert_id)
             );
+
+            CREATE TABLE IF NOT EXISTS audit_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id INTEGER NOT NULL,
+                alert_id TEXT NOT NULL,
+                id_ecriture TEXT NOT NULL,
+                fournisseur TEXT NOT NULL,
+                montant REAL NOT NULL,
+                old_statut TEXT NOT NULL,
+                new_statut TEXT NOT NULL,
+                motif_fp TEXT,
+                commentaire TEXT NOT NULL,
+                changed_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_audit_events_session_alert
+                ON audit_events (session_id, alert_id, id DESC);
             """
         )
 
@@ -184,6 +201,51 @@ def persist_qualifications(
         )
 
 
+def _hydrate_session_row(conn: Any, row: Any) -> Dict[str, Any]:
+    """Hydrate a session DB row with ordered records and persisted qualifications."""
+    session_id = int(row["id"])
+    rec_rows = conn.execute(
+        """
+        SELECT record_json FROM session_records
+        WHERE session_id = ?
+        ORDER BY row_index ASC
+        """,
+        (session_id,),
+    ).fetchall()
+    records = [json.loads(r["record_json"]) for r in rec_rows]
+
+    qual_rows = conn.execute(
+        """
+        SELECT alert_id, statut, motif_fp, commentaire, etape_controle, updated_at
+        FROM qualifications
+        WHERE session_id = ?
+        """,
+        (session_id,),
+    ).fetchall()
+    qual_map = {q["alert_id"]: q for q in qual_rows}
+    for rec in records:
+        q = qual_map.get(rec["alert_id"])
+        if q is not None:
+            rec["statut_audit"] = q["statut"]
+            rec["motif_fp"] = q["motif_fp"]
+            rec["commentaire"] = q["commentaire"]
+            rec["etape_controle"] = q["etape_controle"]
+            rec["date_qualification"] = q["updated_at"]
+
+    return {
+        "session_id": session_id,
+        "filename": row["filename"],
+        "analyzed_at": row["analyzed_at"],
+        "row_count": int(row["row_count"]),
+        "schema_info": json.loads(row["schema_info_json"]),
+        "external_scope": json.loads(row["external_scope_json"]),
+        "drift_info": json.loads(row["drift_info_json"]),
+        "kpis": json.loads(row["kpis_json"]),
+        "charts": json.loads(row["charts_json"]),
+        "records": records,
+    }
+
+
 def load_latest_session(db_path: Path) -> Optional[Dict[str, Any]]:
     """Restore the most recent active session and its records/qualifications, if present."""
     if not db_path.exists():
@@ -204,45 +266,211 @@ def load_latest_session(db_path: Path) -> Optional[Dict[str, Any]]:
             ).fetchone()
         if row is None:
             return None
+        return _hydrate_session_row(conn, row)
 
-        session_id = int(row["id"])
-        rec_rows = conn.execute(
+
+def list_sessions(db_path: Path, limit: int = 20) -> "list[Dict[str, Any]]":
+    """Return compact metadata summaries for stored analysis sessions, newest first."""
+    if not db_path.exists():
+        return []
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        rows = conn.execute(
             """
-            SELECT record_json FROM session_records
-            WHERE session_id = ?
-            ORDER BY row_index ASC
+            SELECT id, filename, analyzed_at, row_count, external_scope_json,
+                   drift_info_json, kpis_json, is_active
+            FROM sessions
+            ORDER BY id DESC
+            LIMIT ?
             """,
-            (session_id,),
+            (int(limit),),
         ).fetchall()
-        records = [json.loads(r["record_json"]) for r in rec_rows]
-
         qual_rows = conn.execute(
             """
-            SELECT alert_id, statut, motif_fp, commentaire, etape_controle, updated_at
+            SELECT session_id, COUNT(*) AS cnt
             FROM qualifications
-            WHERE session_id = ?
-            """,
-            (session_id,),
+            WHERE statut != 'À vérifier'
+            GROUP BY session_id
+            """
         ).fetchall()
-        qual_map = {q["alert_id"]: q for q in qual_rows}
-        for rec in records:
-            q = qual_map.get(rec["alert_id"])
-            if q is not None:
-                rec["statut_audit"] = q["statut"]
-                rec["motif_fp"] = q["motif_fp"]
-                rec["commentaire"] = q["commentaire"]
-                rec["etape_controle"] = q["etape_controle"]
-                rec["date_qualification"] = q["updated_at"]
+        qual_counts = {int(q["session_id"]): int(q["cnt"]) for q in qual_rows}
 
-        return {
-            "session_id": session_id,
-            "filename": row["filename"],
-            "analyzed_at": row["analyzed_at"],
-            "row_count": int(row["row_count"]),
-            "schema_info": json.loads(row["schema_info_json"]),
-            "external_scope": json.loads(row["external_scope_json"]),
-            "drift_info": json.loads(row["drift_info_json"]),
-            "kpis": json.loads(row["kpis_json"]),
-            "charts": json.loads(row["charts_json"]),
-            "records": records,
-        }
+        summaries = []
+        for r in rows:
+            sid = int(r["id"])
+            kpis = json.loads(r["kpis_json"])
+            ext = json.loads(r["external_scope_json"])
+            drift = json.loads(r["drift_info_json"])
+            summaries.append(
+                {
+                    "session_id": sid,
+                    "filename": r["filename"],
+                    "analyzed_at": r["analyzed_at"],
+                    "row_count": int(r["row_count"]),
+                    "alerts_50_plus": int(kpis.get("nb_critiques_elevees", 0)),
+                    "alerts_30_plus": int(kpis.get("nb_alertes", 0)),
+                    "qualified_count": int(qual_counts.get(sid, kpis.get("nb_qualifiees", 0))),
+                    "montant_risque": float(kpis.get("montant_a_risque", 0.0)),
+                    "is_external_scope": bool(ext.get("is_external_scope", False)),
+                    "distribution_status": drift.get("distribution_status"),
+                    "is_active": bool(r["is_active"]),
+                }
+            )
+        return summaries
+
+
+def activate_session(db_path: Path, session_id: int) -> Optional[Dict[str, Any]]:
+    """Mark the requested session active and hydrate its full state from SQLite."""
+    if not db_path.exists():
+        return None
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM sessions WHERE id = ?",
+            (int(session_id),),
+        ).fetchone()
+        if row is None:
+            return None
+        conn.execute("UPDATE sessions SET is_active = 0")
+        conn.execute(
+            "UPDATE sessions SET is_active = 1 WHERE id = ?",
+            (int(session_id),),
+        )
+        hydrated = _hydrate_session_row(conn, row)
+        conn.commit()
+        return hydrated
+
+
+def load_session_snapshot(db_path: Path, session_id: int) -> Optional[Dict[str, Any]]:
+    """Read a stored session without changing which session is marked active."""
+    if not db_path.exists():
+        return None
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM sessions WHERE id = ?",
+            (int(session_id),),
+        ).fetchone()
+        if row is None:
+            return None
+        return _hydrate_session_row(conn, row)
+
+
+def delete_session(db_path: Path, session_id: int) -> bool:
+    """Delete a stored session and promote the latest remaining session if needed."""
+    if not db_path.exists():
+        return False
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT id, is_active FROM sessions WHERE id = ?",
+            (int(session_id),),
+        ).fetchone()
+        if row is None:
+            return False
+        was_active = bool(row["is_active"])
+        conn.execute("DELETE FROM audit_events WHERE session_id = ?", (int(session_id),))
+        conn.execute("DELETE FROM qualifications WHERE session_id = ?", (int(session_id),))
+        conn.execute("DELETE FROM session_records WHERE session_id = ?", (int(session_id),))
+        conn.execute("DELETE FROM sessions WHERE id = ?", (int(session_id),))
+        if was_active:
+            latest = conn.execute(
+                "SELECT id FROM sessions ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if latest is not None:
+                conn.execute(
+                    "UPDATE sessions SET is_active = 1 WHERE id = ?",
+                    (int(latest["id"]),),
+                )
+        conn.commit()
+        return True
+
+
+def log_audit_events(
+    db_path: Path,
+    *,
+    session_id: int,
+    events: List[Dict[str, Any]],
+) -> None:
+    """Append chronological status transition records to the audit_events trail."""
+    if not events:
+        return
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        conn.executemany(
+            """
+            INSERT INTO audit_events (
+                session_id, alert_id, id_ecriture, fournisseur, montant,
+                old_statut, new_statut, motif_fp, commentaire, changed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    int(session_id),
+                    str(ev["alert_id"]),
+                    str(ev["id_ecriture"]),
+                    str(ev.get("fournisseur") or ""),
+                    float(ev.get("montant") or 0.0),
+                    str(ev["old_statut"]),
+                    str(ev["new_statut"]),
+                    ev.get("motif_fp"),
+                    str(ev.get("commentaire") or ""),
+                    str(ev["changed_at"]),
+                )
+                for ev in events
+            ],
+        )
+
+
+def get_audit_trail(
+    db_path: Path,
+    *,
+    session_id: int,
+    alert_id: Optional[str] = None,
+    limit: int = 40,
+) -> "list[Dict[str, Any]]":
+    """Fetch chronological status transition history for a session or single alert."""
+    if not db_path.exists():
+        return []
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        if alert_id:
+            rows = conn.execute(
+                """
+                SELECT id, session_id, alert_id, id_ecriture, fournisseur, montant,
+                       old_statut, new_statut, motif_fp, commentaire, changed_at
+                FROM audit_events
+                WHERE session_id = ? AND alert_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (int(session_id), str(alert_id), int(limit)),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT id, session_id, alert_id, id_ecriture, fournisseur, montant,
+                       old_statut, new_statut, motif_fp, commentaire, changed_at
+                FROM audit_events
+                WHERE session_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (int(session_id), int(limit)),
+            ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "session_id": int(r["session_id"]),
+                "alert_id": r["alert_id"],
+                "id_ecriture": r["id_ecriture"],
+                "fournisseur": r["fournisseur"],
+                "montant": float(r["montant"]),
+                "old_statut": r["old_statut"],
+                "new_statut": r["new_statut"],
+                "motif_fp": r["motif_fp"],
+                "commentaire": r["commentaire"],
+                "changed_at": r["changed_at"],
+            }
+            for r in rows
+        ]
