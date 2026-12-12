@@ -1,6 +1,6 @@
 # IMSI-07 — Détection d'anomalies comptables et de fraudes (Prototype ERP)
 
-Prototype complet d'audit comptable hybride (**Machine Learning non supervisé + Règles métier déterministes**) appliqué aux écritures ERP réelles du jeu **BPI Challenge 2019**.
+Prototype complet d'audit comptable hyhhhbride (**Machine Learning non supervisé + Règles métier déterministes**) appliqué aux écritures ERP réelles du jeu **BPI Challenge 2019**.
 
 ## Architecture du projet
 
